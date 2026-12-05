@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strconv"
@@ -50,7 +51,11 @@ type Session struct {
 	isClient    bool
 	sendPadding bool
 	pktCounter  atomic.Uint32
-	heartbeat   time.Duration
+	// heartbeat is the heartbeat interval in nanoseconds, zero for none. It
+	// can change while the session runs: setHeartbeat stores it and wakes
+	// heartbeatLoop through heartbeatChanged, which holds at most one wakeup.
+	heartbeat        atomic.Int64
+	heartbeatChanged chan struct{}
 	// clientMetadata is sent as the "client" setting verbatim.
 	clientMetadata string
 	// Latency measurement. Each timestamp is written by one goroutine and
@@ -122,19 +127,20 @@ func (s *Session) SetStatsProvider(provider StatsProvider) {
 
 func NewClientSession(conn net.Conn, _padding *atomic.TypedValue[*padding.PaddingFactory], logger logger.Logger, heartbeat time.Duration, clientMetadata string) *Session {
 	s := &Session{
-		conn:           conn,
-		isClient:       true,
-		sendPadding:    true,
-		padding:        _padding,
-		logger:         logger,
-		heartbeat:      heartbeat,
-		clientMetadata: clientMetadata,
+		conn:             conn,
+		isClient:         true,
+		sendPadding:      true,
+		padding:          _padding,
+		logger:           logger,
+		heartbeatChanged: make(chan struct{}, 1),
+		clientMetadata:   clientMetadata,
 		dnsClient: &dnsClientState{
 			ready:     make(chan struct{}),
 			pending:   make(map[uint32]chan dnsResult),
 			abandoned: make(map[uint32]func()),
 		},
 	}
+	s.heartbeat.Store(int64(heartbeat))
 	s.die = make(chan struct{})
 	s.streams = make(map[uint32]*Stream)
 	return s
@@ -182,10 +188,10 @@ func (s *Session) Run() {
 		return
 	}
 
-	// Start heartbeat goroutine if enabled
-	if s.heartbeat > 0 {
-		go s.heartbeatLoop()
-	}
+	// Every client session runs a heartbeat loop, even with heartbeats off,
+	// so that a heartbeat interval set later reaches it. The loop ends with
+	// the session.
+	go s.heartbeatLoop()
 }
 
 // IsClosed does a safe check to see if we have shutdown
@@ -555,31 +561,71 @@ func (s *Session) recvLoop() error {
 	}
 }
 
-func (s *Session) heartbeatLoop() {
-	// Add jitter (0-20% of heartbeat interval) to prevent thundering herd
-	// This ensures sessions don't all send heartbeats at exactly the same time
-	import_time := time.Now().UnixNano()
-	jitter := time.Duration(import_time % int64(s.heartbeat/5))
-
-	s.logger.Trace(fmt.Sprintf("[Heartbeat][Session#%d] Starting heartbeat loop with %v interval (jitter: %v)", s.seq, s.heartbeat, jitter))
-
-	// Wait for jitter before starting the ticker, returning at once if the
-	// session closes meanwhile.
-	jitterTimer := time.NewTimer(jitter)
-	select {
-	case <-jitterTimer.C:
-	case <-s.die:
-		jitterTimer.Stop()
+// setHeartbeat changes the session's heartbeat interval, zero to stop
+// heartbeats. A running heartbeat loop picks the new interval up at once: it
+// restarts its timer, so the next heartbeat goes out after the new interval and
+// a fresh jitter. It is safe to call from any goroutine, before or after Run.
+func (s *Session) setHeartbeat(interval time.Duration) {
+	if interval < 0 {
+		interval = 0
+	}
+	if time.Duration(s.heartbeat.Swap(int64(interval))) == interval {
 		return
 	}
+	select {
+	case s.heartbeatChanged <- struct{}{}:
+	default:
+		// A wakeup is already pending; the loop will read the latest value.
+	}
+}
 
-	ticker := time.NewTicker(s.heartbeat)
-	defer ticker.Stop()
+// heartbeatJitter delays the first heartbeat after the interval is set by up
+// to a fifth of it, so that sessions created or retuned together do not all
+// send heartbeats at the same moment.
+func heartbeatJitter(interval time.Duration) time.Duration {
+	if limit := interval / 5; limit > 0 {
+		return rand.N(limit)
+	}
+	return 0
+}
+
+// heartbeatLoop sends a heartbeat every s.heartbeat while it is not zero, and
+// follows changes to it until the session closes.
+func (s *Session) heartbeatLoop() {
+	timer := time.NewTimer(time.Hour)
+	stopTimer := func() {
+		if !timer.Stop() {
+			// Drain a value an older runtime may have buffered, so that a
+			// stale tick does not follow the Reset below.
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	stopTimer()
+	defer timer.Stop()
+
+	var interval time.Duration
+	arm := func() {
+		stopTimer()
+		interval = time.Duration(s.heartbeat.Load())
+		if interval <= 0 {
+			s.logger.Trace(fmt.Sprintf("[Heartbeat][Session#%d] Heartbeats off", s.seq))
+			return
+		}
+		jitter := heartbeatJitter(interval)
+		s.logger.Trace(fmt.Sprintf("[Heartbeat][Session#%d] Heartbeat every %v (jitter: %v)", s.seq, interval, jitter))
+		timer.Reset(interval + jitter)
+	}
+	arm()
 
 	heartbeatCount := 0
 	for {
 		select {
-		case <-ticker.C:
+		case <-s.heartbeatChanged:
+			arm()
+		case <-timer.C:
 			if s.IsClosed() {
 				return
 			}
@@ -591,6 +637,7 @@ func (s *Session) heartbeatLoop() {
 				s.Close()
 				return
 			}
+			timer.Reset(interval)
 		case <-s.die:
 			s.logger.Trace(fmt.Sprintf("[Heartbeat][Session#%d] Stopped after %d heartbeats", s.seq, heartbeatCount))
 			return

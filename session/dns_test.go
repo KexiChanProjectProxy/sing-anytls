@@ -660,9 +660,9 @@ func TestDNSBusySessionNotClosedAsIdle(t *testing.T) {
 		return session != nil && session.dnsBusy()
 	})
 	session := anySession(client)
-	client.idleCleanupExpTime(time.Now().Add(time.Hour))
-	client.closeAfterIdle = time.Nanosecond
-	client.retireCleanup()
+	client.idleCleanupExpTime(client.options.Load(), time.Now().Add(time.Hour))
+	client.SetSessionRetirement(time.Nanosecond, 0)
+	client.retireCleanup(client.options.Load())
 	if session.IsClosed() {
 		t.Fatal("pool maintenance closed a session with a DNS query in flight")
 	}
@@ -670,7 +670,7 @@ func TestDNSBusySessionNotClosedAsIdle(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("held query: %v", err)
 	}
-	client.idleCleanupExpTime(time.Now().Add(time.Hour))
+	client.idleCleanupExpTime(client.options.Load(), time.Now().Add(time.Hour))
 	if !session.IsClosed() {
 		t.Fatal("idle session not closed once its query finished")
 	}

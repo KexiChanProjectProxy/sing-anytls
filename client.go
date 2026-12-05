@@ -80,6 +80,52 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	return c, nil
 }
 
+// PoolOptions are the session options a running client can change. They are
+// the ClientConfig fields of the same names; see session.PoolOptions for when
+// a change to each takes effect.
+type PoolOptions = session.PoolOptions
+
+// PoolOptions returns the options in effect, after the defaults NewClient
+// applies: an IdleSessionCheckInterval or IdleSessionTimeout of 5s or less
+// reads as 30s.
+func (c *Client) PoolOptions() PoolOptions {
+	return c.sessionClient.PoolOptions()
+}
+
+// SetPoolOptions changes the pool options of the running client. It returns
+// an error, changing nothing, when a value is negative or the client is
+// closed. Otherwise it applies the options and runs one maintenance pass
+// before returning:
+//
+//   - IdleSessionCheckInterval resets the maintenance ticker at once, with the
+//     same 5s-or-less-means-30s default as NewClient.
+//   - IdleSessionTimeout, MinIdleSession, MinIdleSessionForAge,
+//     EnsureIdleSession, EnsureIdleSessionCreateRate and CloseAfterIdle are
+//     read by every maintenance pass, the one run here included: sessions a
+//     lowered timeout has expired close now, and a raised EnsureIdleSession
+//     starts dialing now (the dials finish in the background).
+//   - Heartbeat applies at once to every open session, and to sessions opened
+//     later; zero stops heartbeats.
+//   - MaxConnectionLifetime, ConnectionLifetimeJitter, CloseAfterLifetime and
+//     ClientMetadata apply to sessions opened from now on; open sessions keep
+//     the deadlines they drew and the metadata they sent.
+//
+// Lowering MinIdleSession or EnsureIdleSession does not close idle sessions by
+// itself; call TrimIdleSessions for that. With DisableReuse there is no pool:
+// the options are stored, the heartbeat applied, and no pass runs.
+func (c *Client) SetPoolOptions(options PoolOptions) error {
+	return c.sessionClient.SetPoolOptions(options)
+}
+
+// TrimIdleSessions closes the idle sessions beyond the keep most preferred
+// ones (measured, lowest latency, newest) at once and returns how many it
+// closed. It never touches a session carrying a stream, and never closes an
+// idle session with DNS queries in flight, which counts toward keep. It does
+// not change any option, and returns 0 with DisableReuse.
+func (c *Client) TrimIdleSessions(keep int) int {
+	return c.sessionClient.TrimIdleSessions(keep)
+}
+
 // SetStatsHandler makes sessions opened from now on ask the server for its view
 // of the connection, and delivers each report to handler with the number of
 // the session it describes. It is harmless against a server that does not
