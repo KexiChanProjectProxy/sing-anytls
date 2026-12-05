@@ -236,7 +236,7 @@ func pooledSession(t *testing.T, client *Client, seq uint64, latency time.Durati
 	session.conn = conn
 	session.createdAt = createdAt
 	session.idleSince = createdAt
-	session.maxLifetime = client.maxConnectionLifetime
+	session.maxLifetime = client.options.Load().MaxConnectionLifetime
 	client.idleSession.Insert(math.MaxUint64-seq, session)
 	return session
 }

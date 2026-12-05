@@ -661,7 +661,7 @@ func TestDNSBusySessionNotClosedAsIdle(t *testing.T) {
 	})
 	session := anySession(client)
 	client.idleCleanupExpTime(time.Now().Add(time.Hour))
-	client.closeAfterIdle = time.Nanosecond
+	client.SetSessionRetirement(time.Nanosecond, 0)
 	client.retireCleanup()
 	if session.IsClosed() {
 		t.Fatal("pool maintenance closed a session with a DNS query in flight")
