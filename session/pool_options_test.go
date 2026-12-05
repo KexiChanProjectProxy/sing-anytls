@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -173,7 +174,7 @@ func TestSetPoolOptionsDialsImmediatelyWithoutOverCreating(t *testing.T) {
 	wg.Wait()
 	close(gate)
 	waitFor(t, "three idle sessions", func() bool { return idleCount(client) == 3 })
-	waitFor(t, "no pending dials", func() bool { return client.ensurePending.Load() == 0 })
+	waitFor(t, "no pending dials", func() bool { return pendingDials(client) == 0 })
 	client.maintain()
 	time.Sleep(20 * time.Millisecond)
 	if n := dials.Load(); n != 3 {
@@ -197,7 +198,7 @@ func TestLoweredEnsureDropsSessionsStillDialing(t *testing.T) {
 		t.Fatalf("SetPoolOptions: %v", err)
 	}
 	close(gate)
-	waitFor(t, "no pending dials", func() bool { return client.ensurePending.Load() == 0 })
+	waitFor(t, "no pending dials", func() bool { return pendingDials(client) == 0 })
 	if n := idleCount(client); n != 0 {
 		t.Fatalf("%d idle sessions after ensure_idle_session was lowered to 0", n)
 	}
@@ -389,4 +390,98 @@ func TestCheckIntervalChangeTakesEffect(t *testing.T) {
 	client.optionsLock.Unlock()
 	waitFor(t, "a maintenance pass at the new interval", func() bool { return dials.Load() == 1 })
 	waitFor(t, "the pooled session", func() bool { return idleCount(client) == 1 })
+}
+
+func pendingDials(c *Client) int {
+	c.idleSessionLock.Lock()
+	defer c.idleSessionLock.Unlock()
+	return c.ensurePending
+}
+
+// Huge lifetimes and jitters, which SetPoolOptions accepts, must not overflow
+// the draw: rand.N panics on a non-positive range, and in an ensure_idle_session
+// goroutine that would end the process.
+func TestLifetimeDrawsDoNotOverflow(t *testing.T) {
+	huge := time.Duration(math.MaxInt64)
+	for _, c := range []struct{ lifetime, jitter time.Duration }{
+		{time.Hour, huge},
+		{huge, huge},
+		{huge, time.Second},
+		{huge / 2, huge / 2},
+	} {
+		if got := jitteredLifetime(c.lifetime, c.jitter); got < time.Second || got > 3*maxLifetime {
+			t.Fatalf("jitteredLifetime(%v, %v) = %v", c.lifetime, c.jitter, got)
+		}
+	}
+	if got := retirementLifetime(huge); got <= 0 || got > maxLifetime {
+		t.Fatalf("retirementLifetime(max) = %v", got)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	rawServer(t, serverConn, 0, 0)
+	client := newLatencyClient(clientConn, 0, "")
+	defer client.Close()
+	options := client.PoolOptions()
+	options.MaxConnectionLifetime = huge
+	options.ConnectionLifetimeJitter = huge
+	options.CloseAfterLifetime = huge
+	if err := client.SetPoolOptions(options); err != nil {
+		t.Fatalf("SetPoolOptions: %v", err)
+	}
+	session, err := client.createSession(context.Background())
+	if err != nil {
+		t.Fatalf("createSession: %v", err)
+	}
+	if session.maxLifetime <= 0 || !session.retireAt.After(session.createdAt) {
+		t.Fatalf("maxLifetime=%v retireAt=%v createdAt=%v", session.maxLifetime, session.retireAt, session.createdAt)
+	}
+}
+
+// hangingClient returns a client whose dials never complete before their
+// context ends, and the number of dials still running.
+func hangingClient(t *testing.T) (*Client, *atomic.Int32) {
+	t.Helper()
+	var running atomic.Int32
+	client := NewClient(context.Background(), logger.NOP(), func(ctx context.Context) (net.Conn, error) {
+		running.Add(1)
+		defer running.Add(-1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, testPadding(), time.Hour, time.Hour, 0, 0, 0, 0, 0, 0, 0, false, nil, "")
+	t.Cleanup(func() { client.Close() })
+	return client, &running
+}
+
+// Closing the client ends a hung ensure_idle_session dial.
+func TestCloseCancelsEnsureDial(t *testing.T) {
+	checkLeaks(t)
+	client, running := hangingClient(t)
+	if err := client.SetPoolOptions(PoolOptions{EnsureIdleSession: 2}); err != nil {
+		t.Fatalf("SetPoolOptions: %v", err)
+	}
+	waitFor(t, "the dials to start", func() bool { return running.Load() == 2 })
+	client.Close()
+	waitFor(t, "the dials to end", func() bool { return running.Load() == 0 && pendingDials(client) == 0 })
+}
+
+// A hung ensure_idle_session dial gives its pending slot back after the dial
+// timeout, so that the next pass can dial again.
+func TestHungEnsureDialFreesItsSlot(t *testing.T) {
+	saved := ensureDialTimeout
+	ensureDialTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { ensureDialTimeout = saved })
+
+	client, running := hangingClient(t)
+	if err := client.SetPoolOptions(PoolOptions{EnsureIdleSession: 1}); err != nil {
+		t.Fatalf("SetPoolOptions: %v", err)
+	}
+	if n := pendingDials(client); n != 1 {
+		t.Fatalf("pending dials = %d, want 1", n)
+	}
+	waitFor(t, "the dial to time out", func() bool { return running.Load() == 0 && pendingDials(client) == 0 })
+	client.maintain()
+	if n := pendingDials(client); n != 1 {
+		t.Fatalf("pending dials after the timeout = %d, want a new one", n)
+	}
 }

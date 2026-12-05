@@ -189,10 +189,13 @@ func (c *Client) maintain() {
 		return
 	default:
 	}
-	c.retireCleanup()
-	c.idleCleanup()
-	c.ageCleanup()
-	c.ensureIdleSessionPool()
+	// One snapshot for the whole pass, so that its steps never combine an
+	// old setting with a new one.
+	options := c.options.Load()
+	c.retireCleanup(options)
+	c.idleCleanup(options)
+	c.ageCleanup(options)
+	c.ensureIdleSessionPool(options)
 }
 
 // trimReason is the reason reported for sessions TrimIdleSessions closes, and
@@ -219,6 +222,7 @@ func (c *Client) TrimIdleSessions(keep int) int {
 		session *Session
 		key     uint64
 		latency Latency
+		idleFor time.Duration
 	}
 	var candidates []candidate
 	busy := 0
@@ -234,7 +238,7 @@ func (c *Client) TrimIdleSessions(keep int) int {
 		case session.dnsBusy():
 			busy++
 		default:
-			candidates = append(candidates, candidate{session, it.Key(), session.Latency()})
+			candidates = append(candidates, candidate{session, it.Key(), session.Latency(), now.Sub(session.idleSince)})
 		}
 	}
 	slices.SortFunc(candidates, func(a, b candidate) int {
@@ -255,7 +259,7 @@ func (c *Client) TrimIdleSessions(keep int) int {
 	for i, s := range closing {
 		age := now.Sub(s.session.createdAt)
 		c.logger.Debug(fmt.Sprintf("[Trim] Closing session #%d (seq=%d, age=%v, idle=%v, latency=%v, samples=%d)",
-			i+1, s.session.seq, age, now.Sub(s.session.idleSince), s.latency.Smoothed, s.latency.Samples))
+			i+1, s.session.seq, age, s.idleFor, s.latency.Smoothed, s.latency.Samples))
 		if c.metricsCallback != nil {
 			c.metricsCallback.SessionClosed(trimReason, age.Seconds())
 		}

@@ -55,8 +55,11 @@ type Client struct {
 	// maintenanceLock serialises maintenance passes and TrimIdleSessions.
 	maintenanceLock sync.Mutex
 	// ensurePending counts the sessions ensure_idle_session is dialing, which
-	// the next pass counts toward the target.
-	ensurePending stdatomic.Int32
+	// the next pass counts toward the target. It is protected by
+	// idleSessionLock, and a dial leaves it in the same critical section that
+	// pools its session, so idle plus pending never counts a session twice or
+	// not at all.
+	ensurePending int
 	disableReuse  bool
 
 	logger          logger.Logger
@@ -203,10 +206,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	sessionCreated := false
 	var idleFor time.Duration
 	if !c.disableReuse {
-		session = c.getIdleSession()
-		if session != nil {
-			idleFor = time.Since(session.idleSince)
-		}
+		session, idleFor = c.getIdleSessionFor()
 	}
 	if session == nil {
 		session, err = c.createSession(ctx)
@@ -325,10 +325,21 @@ func (c *Client) IdleLatency() (time.Duration, bool) {
 
 // getIdleSession takes the preferred idle session out of the pool: the one
 // with the lowest measured latency, or the newest when none is measured.
-func (c *Client) getIdleSession() (idle *Session) {
+func (c *Client) getIdleSession() *Session {
+	session, _ := c.getIdleSessionFor()
+	return session
+}
+
+// getIdleSessionFor is getIdleSession that also returns how long the session
+// sat in the pool, read under idleSessionLock, which guards idleSince.
+func (c *Client) getIdleSessionFor() (idle *Session, idleFor time.Duration) {
 	c.idleSessionLock.Lock()
 	var idleKey uint64
-	var retired []*Session
+	type retiredSession struct {
+		session *Session
+		idleFor time.Duration
+	}
+	var retired []retiredSession
 	now := time.Now()
 	for it := c.idleSession.Iterate(); it.IsNotEnd(); it.MoveToNext() {
 		session := it.Value()
@@ -338,7 +349,7 @@ func (c *Client) getIdleSession() (idle *Session) {
 		}
 		if session.retired(now) {
 			if !session.dnsBusy() {
-				retired = append(retired, session)
+				retired = append(retired, retiredSession{session, now.Sub(session.idleSince)})
 			}
 			continue
 		}
@@ -348,14 +359,15 @@ func (c *Client) getIdleSession() (idle *Session) {
 	}
 	if idle != nil {
 		c.idleSession.Remove(idleKey)
+		idleFor = now.Sub(idle.idleSince)
 	}
-	for _, session := range retired {
-		c.idleSession.Remove(math.MaxUint64 - session.seq)
+	for _, r := range retired {
+		c.idleSession.Remove(math.MaxUint64 - r.session.seq)
 	}
 	idleCount := c.idleSession.Len()
 	c.idleSessionLock.Unlock()
-	for _, session := range retired {
-		c.closeRetired(session, retireReasonLifetime, "idle "+now.Sub(session.idleSince).String())
+	for _, r := range retired {
+		c.closeRetired(r.session, retireReasonLifetime, "idle "+r.idleFor.String())
 	}
 	if idle != nil {
 		latency := idle.Latency()
@@ -516,19 +528,19 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) idleCleanup() {
-	c.idleCleanupExpTime(time.Now().Add(-c.options.Load().IdleSessionTimeout))
+func (c *Client) idleCleanup(options *PoolOptions) {
+	c.idleCleanupExpTime(options, time.Now().Add(-options.IdleSessionTimeout))
 }
 
-func (c *Client) idleCleanupExpTime(expTime time.Time) {
+func (c *Client) idleCleanupExpTime(options *PoolOptions, expTime time.Time) {
 	now := time.Now()
-	options := c.options.Load()
 
 	type sessionInfo struct {
-		session  *Session
-		key      uint64
-		idleTime time.Duration
-		latency  Latency
+		session   *Session
+		key       uint64
+		idleSince time.Time
+		idleTime  time.Duration
+		latency   Latency
 	}
 	var expired []sessionInfo
 	activeCount := 0
@@ -543,10 +555,11 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 			continue
 		}
 		expired = append(expired, sessionInfo{
-			session:  session,
-			key:      it.Key(),
-			idleTime: now.Sub(session.idleSince),
-			latency:  session.Latency(),
+			session:   session,
+			key:       it.Key(),
+			idleSince: session.idleSince,
+			idleTime:  now.Sub(session.idleSince),
+			latency:   session.Latency(),
 		})
 	}
 
@@ -578,7 +591,7 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 
 	for i, s := range sessionToClose {
 		c.logger.Debug(fmt.Sprintf("[IdleCleanup] Closing session #%d (seq=%d, idle=%v, idleSince=%v, latency=%v, samples=%d)",
-			i+1, s.session.seq, s.idleTime, s.session.idleSince, s.latency.Smoothed, s.latency.Samples))
+			i+1, s.session.seq, s.idleTime, s.idleSince, s.latency.Smoothed, s.latency.Samples))
 
 		// Report session closure metrics
 		if c.metricsCallback != nil {
@@ -599,8 +612,7 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 // sessions exist in the pool. When the idle sessions and those it is still
 // dialing fall short of the target, it dials the difference asynchronously,
 // at most ensure_idle_session_create_rate per pass.
-func (c *Client) ensureIdleSessionPool() {
-	options := c.options.Load()
+func (c *Client) ensureIdleSessionPool(options *PoolOptions) {
 	target := options.EnsureIdleSession
 	// Feature disabled if ensureIdleSession is 0
 	if target <= 0 {
@@ -614,15 +626,21 @@ func (c *Client) ensureIdleSessionPool() {
 	default:
 	}
 
-	// Count current idle sessions
+	// Count the idle sessions and those still being dialed, which count too
+	// or a pass soon after this one would dial them again, and reserve the
+	// dials this pass starts in the same critical section.
 	c.idleSessionLock.Lock()
 	currentIdleCount := c.idleSession.Len()
-	c.idleSessionLock.Unlock()
-	pending := int(c.ensurePending.Load())
-
-	// Calculate how many sessions we need to create. Sessions still being
-	// dialed count, or a pass soon after this one would dial them again.
+	pending := c.ensurePending
 	deficit := target - currentIdleCount - pending
+	toCreate := deficit
+	if rate := options.EnsureIdleSessionCreateRate; rate > 0 && deficit > rate {
+		toCreate = rate
+	}
+	if deficit > 0 {
+		c.ensurePending += toCreate
+	}
+	c.idleSessionLock.Unlock()
 	if deficit <= 0 {
 		return
 	}
@@ -632,10 +650,7 @@ func (c *Client) ensureIdleSessionPool() {
 		c.metricsCallback.EnsureIdleDeficit(deficit)
 	}
 
-	// Apply rate limiting if configured
-	toCreate := deficit
-	if rate := options.EnsureIdleSessionCreateRate; rate > 0 && deficit > rate {
-		toCreate = rate
+	if toCreate < deficit {
 		c.logger.Trace(fmt.Sprintf("[EnsureIdleSession] Current idle sessions: %d, dialing: %d, target: %d, deficit=%d, rate-limited to creating %d sessions (will create %d more in next cycle)",
 			currentIdleCount, pending, target, deficit, toCreate, deficit-toCreate))
 	} else {
@@ -649,21 +664,24 @@ func (c *Client) ensureIdleSessionPool() {
 	}
 
 	// Create sessions asynchronously to not block the periodic check. Each
-	// is counted as pending until it is in the pool or has failed.
-	c.ensurePending.Add(int32(toCreate))
+	// is counted as pending until it is in the pool, closed or failed.
+	dialTimeout := ensureDialTimeout
 	for i := 0; i < toCreate; i++ {
 		go func(index int) {
-			defer c.ensurePending.Add(-1)
-			// Check if client is closing before creating
-			select {
-			case <-c.die.Done():
-				return
-			default:
+			// The dial is not tied to any stream request, but it ends with
+			// the client and after ensureDialTimeout, so that a dial that
+			// never returns cannot hold its pending slot for good.
+			ctx, cancel := context.WithTimeout(c.die, dialTimeout)
+			defer cancel()
+			var session *Session
+			err := ctx.Err()
+			if err == nil {
+				session, err = c.createSession(ctx)
 			}
-
-			// Create session with background context (not tied to any specific stream request)
-			session, err := c.createSession(context.Background())
 			if err != nil {
+				c.idleSessionLock.Lock()
+				c.ensurePending--
+				c.idleSessionLock.Unlock()
 				c.logger.Trace(fmt.Sprintf("[EnsureIdleSession] Failed to create session #%d: %v", index+1, err))
 				return
 			}
@@ -677,6 +695,7 @@ func (c *Client) ensureIdleSessionPool() {
 			// while it was dialed and the pool already holds what the new
 			// options keep.
 			c.idleSessionLock.Lock()
+			c.ensurePending--
 			current := c.options.Load()
 			if current.EnsureIdleSession < target && c.idleSession.Len() >= max(current.EnsureIdleSession, current.MinIdleSession) {
 				c.idleSessionLock.Unlock()
@@ -701,6 +720,10 @@ func (c *Client) ensureIdleSessionPool() {
 	}
 }
 
+// ensureDialTimeout bounds a session dial started for ensure_idle_session. It
+// is a variable so that tests can shorten it.
+var ensureDialTimeout = 30 * time.Second
+
 // ageCleanup closes idle sessions that have exceeded their maximum lifetime.
 // The highest-latency ones are closed first, unmeasured ones before them and
 // the oldest between equals, while respecting min_idle_session_for_age.
@@ -708,9 +731,9 @@ func (c *Client) ensureIdleSessionPool() {
 // Each session drew its lifetime from max_connection_lifetime when it opened,
 // so sessions opened under an earlier, longer or non-zero setting are still
 // closed at the lifetime they drew.
-func (c *Client) ageCleanup() {
+func (c *Client) ageCleanup(options *PoolOptions) {
 	now := time.Now()
-	minIdleSessionForAge := c.options.Load().MinIdleSessionForAge
+	minIdleSessionForAge := options.MinIdleSessionForAge
 
 	type sessionToClose struct {
 		session   *Session
@@ -847,6 +870,7 @@ const maxHandshakeFailures = 3
 // uniformly from [0.9, 1] of it, so that sessions created together, such as an
 // ensure_idle_session batch, do not all retire at once.
 func retirementLifetime(lifetime time.Duration) time.Duration {
+	lifetime = min(lifetime, maxLifetime)
 	jitter := lifetime / 10
 	if jitter <= 0 {
 		return lifetime
@@ -880,11 +904,12 @@ func (c *Client) closeRetired(session *Session, reason string, state string) {
 //
 // Each session drew its close_after_lifetime deadline when it opened, so it
 // keeps it whatever the setting is now; close_after_idle is the current one.
-func (c *Client) retireCleanup() {
-	closeAfterIdle := c.options.Load().CloseAfterIdle
+func (c *Client) retireCleanup(options *PoolOptions) {
+	closeAfterIdle := options.CloseAfterIdle
 	type retiring struct {
 		session *Session
 		reason  string
+		idleFor time.Duration
 	}
 	var closing []retiring
 	now := time.Now()
@@ -896,9 +921,9 @@ func (c *Client) retireCleanup() {
 			// Retirement never interrupts a DNS query, as it never
 			// interrupts a stream.
 		case session.retired(now):
-			closing = append(closing, retiring{session, retireReasonLifetime})
+			closing = append(closing, retiring{session, retireReasonLifetime, now.Sub(session.idleSince)})
 		case closeAfterIdle > 0 && now.Sub(session.idleSince) > closeAfterIdle:
-			closing = append(closing, retiring{session, retireReasonIdle})
+			closing = append(closing, retiring{session, retireReasonIdle, now.Sub(session.idleSince)})
 		}
 	}
 	for _, s := range closing {
@@ -906,9 +931,14 @@ func (c *Client) retireCleanup() {
 	}
 	c.idleSessionLock.Unlock()
 	for _, s := range closing {
-		c.closeRetired(s.session, s.reason, "idle "+now.Sub(s.session.idleSince).String())
+		c.closeRetired(s.session, s.reason, "idle "+s.idleFor.String())
 	}
 }
+
+// maxLifetime caps max_connection_lifetime, its jitter and
+// close_after_lifetime, about 73 years, so that lifetime+2*jitter+1 cannot
+// overflow and createdAt plus the lifetime stays a valid time.
+const maxLifetime = time.Duration(math.MaxInt64 / 4)
 
 // jitteredLifetime draws a session's max_connection_lifetime uniformly from
 // [lifetime-jitter, lifetime+jitter], and never below one second.
@@ -917,7 +947,12 @@ func (c *Client) retireCleanup() {
 // it. For any realistic seq that product is a few microseconds, far below a
 // jitter in seconds, so every session got lifetime-jitter/2 and sessions
 // created together still expired together.
+//
+// Both are capped at maxLifetime first, so that no setting overflows the
+// arithmetic: a range wider than int64 would make rand.N panic.
 func jitteredLifetime(lifetime, jitter time.Duration) time.Duration {
+	lifetime = min(lifetime, maxLifetime)
+	jitter = min(jitter, maxLifetime)
 	if jitter > 0 {
 		lifetime += rand.N(2*jitter+1) - jitter
 	}

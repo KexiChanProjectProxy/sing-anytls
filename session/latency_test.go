@@ -251,7 +251,7 @@ func TestAgeCleanupClosesHighestLatencyFirst(t *testing.T) {
 	slow := pooledSession(t, client, 3, 50*time.Millisecond, old)
 	medium := pooledSession(t, client, 4, 30*time.Millisecond, old)
 
-	client.ageCleanup()
+	client.ageCleanup(client.options.Load())
 	waitFor(t, "two sessions to close", func() bool { return unmeasured.IsClosed() && slow.IsClosed() })
 	if fast.IsClosed() || medium.IsClosed() {
 		t.Fatal("age cleanup closed a lower-latency session")
@@ -270,7 +270,7 @@ func TestIdleCleanupProtectsLowestLatency(t *testing.T) {
 	fast := pooledSession(t, client, 2, 10*time.Millisecond, old)
 	unmeasured := pooledSession(t, client, 3, 0, old)
 
-	client.idleCleanupExpTime(time.Now())
+	client.idleCleanupExpTime(client.options.Load(), time.Now())
 	if !slow.IsClosed() || !unmeasured.IsClosed() {
 		t.Fatal("idle cleanup kept a session it should have closed")
 	}
@@ -368,7 +368,7 @@ func TestCloseAfterIdleIgnoresPoolProtection(t *testing.T) {
 	stale := pooledSession(t, client, 1, 10*time.Millisecond, now.Add(-2*time.Second))
 	fresh := pooledSession(t, client, 2, 50*time.Millisecond, now.Add(-500*time.Millisecond))
 
-	client.retireCleanup()
+	client.retireCleanup(client.options.Load())
 	if !stale.IsClosed() {
 		t.Fatal("a session idle past close_after_idle was kept by min_idle_session")
 	}
@@ -391,7 +391,7 @@ func TestCloseAfterLifetimeIgnoresAgeProtection(t *testing.T) {
 	young.retireAt = now.Add(time.Hour)
 	client.SetSessionRetirement(0, time.Hour)
 
-	client.retireCleanup()
+	client.retireCleanup(client.options.Load())
 	if !retired.IsClosed() || young.IsClosed() {
 		t.Fatalf("retired closed=%v young closed=%v", retired.IsClosed(), young.IsClosed())
 	}
@@ -433,7 +433,7 @@ func TestRetirementWaitsForTheStream(t *testing.T) {
 	}
 	session := anySession(client)
 	session.retireAt = time.Now().Add(-time.Second)
-	client.retireCleanup()
+	client.retireCleanup(client.options.Load())
 	if session.IsClosed() {
 		t.Fatal("retirement closed a session that was carrying a stream")
 	}
