@@ -41,6 +41,13 @@ type Session struct {
 	// retireAt is the close_after_lifetime deadline, zero without one.
 	retireAt  time.Time
 	idleSince time.Time
+	// keptIdle marks a session pooled while the pool is suspended because
+	// its stream was opened with ContextWithKeepSession. Guarded by
+	// Client.idleSessionLock.
+	keptIdle bool
+	// keptUntil is when a kept session stops waiting for its stream.
+	// Guarded by Client.idleSessionLock.
+	keptUntil time.Time
 	padding   *atomic.TypedValue[*padding.PaddingFactory]
 	logger    logger.Logger
 
@@ -86,6 +93,10 @@ type Session struct {
 	// dnsParked counts the dnsUsers slots held by queries whose callers gave
 	// up, until the server answers them.
 	dnsParked atomic.Int32
+	// dnsSlotLock is held to change dnsUsers or dnsParked, and by
+	// claimIdleClose to read both at once. They stay atomic for the
+	// lock-free reads that only need an estimate.
+	dnsSlotLock sync.Mutex
 	// probeClient is the client half of probing, and probing is set while a
 	// probe runs, when latency samples are not taken.
 	probeClient probeClientState
