@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -61,6 +62,10 @@ type Client struct {
 	// not at all.
 	ensurePending int
 	disableReuse  bool
+	// suspended is set by SetIdleSuspended. It is read under idleSessionLock
+	// wherever a session enters the pool, so that a session pooled before
+	// SetIdleSuspended(true) is seen by the trim that follows it.
+	suspended stdatomic.Bool
 
 	logger          logger.Logger
 	metricsCallback MetricsCallback
@@ -205,6 +210,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 
 	sessionCreated := false
 	var idleFor time.Duration
+	keep := keepSessionFromContext(ctx)
 	if !c.disableReuse {
 		session, idleFor = c.getIdleSessionFor()
 	}
@@ -233,7 +239,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 			c.metricsCallback.StreamClosed()
 		}
 
-		c.releaseSession(session)
+		c.releaseSessionKeep(session, keep)
 	}
 
 	stream, err = session.openStream(dieHook)
@@ -261,6 +267,13 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 // releaseSession returns a session that a stream or a probe held to the idle
 // pool, or closes it when it is not to be reused.
 func (c *Client) releaseSession(session *Session) {
+	c.releaseSessionKeep(session, false)
+}
+
+// releaseSessionKeep is releaseSession for a stream opened with a context from
+// ContextWithKeepSession when keep is true: a suspended pool then keeps the
+// session for the next stream, see ContextWithKeepSession.
+func (c *Client) releaseSessionKeep(session *Session, keep bool) {
 	if session.IsClosed() {
 		return
 	}
@@ -268,8 +281,9 @@ func (c *Client) releaseSession(session *Session) {
 		session.Close()
 		return
 	}
-	if session.retired(time.Now()) {
-		// Its user was the only thing keeping a retired session open.
+	if session.retired(time.Now()) && session.claimIdleClose() {
+		// Its user was the only thing keeping a retired session open. One
+		// still carrying a DNS query is pooled, and retires once that ends.
 		c.closeRetired(session, retireReasonLifetime, "its stream ended")
 		return
 	}
@@ -288,6 +302,33 @@ func (c *Client) releaseSession(session *Session) {
 		session.Close()
 	default:
 		c.idleSessionLock.Lock()
+		if session.IsClosed() {
+			// Closed meanwhile; its dieHook already ran and would not
+			// take it out of the pool again.
+			c.idleSessionLock.Unlock()
+			return
+		}
+		// A session with DNS queries in flight stays pooled; the last of
+		// them trims it, see releaseDNS.
+		session.keptIdle = false
+		if c.suspended.Load() && keep {
+			session.keptIdle = true
+			// Its own deadline, which DNS use of the session does not
+			// move; closed then if no stream took it, as when the
+			// warm-up it carried failed, whatever the maintenance
+			// interval.
+			session.keptUntil = time.Now().Add(keptIdleGrace)
+			time.AfterFunc(keptIdleGrace+time.Millisecond, c.trimSuspended)
+		} else if c.suspended.Load() && session.claimIdleClose() {
+			c.idleSessionLock.Unlock()
+			c.logger.Debug(fmt.Sprintf("[Suspend] Closing session (seq=%d): its user ended while the pool is suspended", session.seq))
+			if c.metricsCallback != nil {
+				c.metricsCallback.SessionClosed(suspendReason, time.Since(session.createdAt).Seconds())
+			}
+			session.Close()
+			c.updatePoolMetrics()
+			return
+		}
 		session.idleSince = time.Now()
 		c.idleSession.Insert(math.MaxUint64-session.seq, session)
 		c.idleSessionLock.Unlock()
@@ -304,6 +345,10 @@ func (c *Client) releaseSession(session *Session) {
 func (c *Client) IdleLatency() (time.Duration, bool) {
 	c.idleSessionLock.Lock()
 	defer c.idleSessionLock.Unlock()
+	if c.suspended.Load() {
+		// A suspended pool hands out no idle session.
+		return 0, false
+	}
 	var best time.Duration
 	found := false
 	now := time.Now()
@@ -334,6 +379,9 @@ func (c *Client) getIdleSession() *Session {
 // sat in the pool, read under idleSessionLock, which guards idleSince.
 func (c *Client) getIdleSessionFor() (idle *Session, idleFor time.Duration) {
 	c.idleSessionLock.Lock()
+	// Read under the lock, so that once SetIdleSuspended has returned only
+	// a session kept by ContextWithKeepSession is handed out.
+	suspended := c.suspended.Load()
 	var idleKey uint64
 	type retiredSession struct {
 		session *Session
@@ -347,8 +395,11 @@ func (c *Client) getIdleSessionFor() (idle *Session, idleFor time.Duration) {
 		if session.IsClosed() {
 			continue
 		}
+		if suspended && (!session.keptIdle || !now.Before(session.keptUntil)) {
+			continue
+		}
 		if session.retired(now) {
-			if !session.dnsBusy() {
+			if session.claimIdleClose() {
 				retired = append(retired, retiredSession{session, now.Sub(session.idleSince)})
 			}
 			continue
@@ -360,6 +411,7 @@ func (c *Client) getIdleSessionFor() (idle *Session, idleFor time.Duration) {
 	if idle != nil {
 		c.idleSession.Remove(idleKey)
 		idleFor = now.Sub(idle.idleSince)
+		idle.keptIdle = false
 	}
 	for _, r := range retired {
 		c.idleSession.Remove(math.MaxUint64 - r.session.seq)
@@ -573,9 +625,16 @@ func (c *Client) idleCleanupExpTime(options *PoolOptions, expTime time.Time) {
 		s.session.idleSince = now
 	}
 	sessionToClose := expired[protectedCount:]
+	claimed := sessionToClose[:0]
 	for _, s := range sessionToClose {
+		// A DNS query that took a slot without registering yet keeps it.
+		if !s.session.claimIdleClose() {
+			continue
+		}
 		c.idleSession.Remove(s.key)
+		claimed = append(claimed, s)
 	}
+	sessionToClose = claimed
 	c.idleSessionLock.Unlock()
 
 	// Log cleanup activity if there are sessions to close or sessions were protected
@@ -630,6 +689,11 @@ func (c *Client) ensureIdleSessionPool(options *PoolOptions) {
 	// or a pass soon after this one would dial them again, and reserve the
 	// dials this pass starts in the same critical section.
 	c.idleSessionLock.Lock()
+	if c.suspended.Load() {
+		// Suspended after this pass began.
+		c.idleSessionLock.Unlock()
+		return
+	}
 	currentIdleCount := c.idleSession.Len()
 	pending := c.ensurePending
 	deficit := target - currentIdleCount - pending
@@ -675,6 +739,10 @@ func (c *Client) ensureIdleSessionPool(options *PoolOptions) {
 			defer cancel()
 			var session *Session
 			err := ctx.Err()
+			if err == nil && c.suspended.Load() {
+				// Suspended before this dial started.
+				err = errIdleSuspended
+			}
 			if err == nil {
 				session, err = c.createSession(ctx)
 			}
@@ -683,6 +751,11 @@ func (c *Client) ensureIdleSessionPool(options *PoolOptions) {
 				c.ensurePending--
 				c.idleSessionLock.Unlock()
 				c.logger.Trace(fmt.Sprintf("[EnsureIdleSession] Failed to create session #%d: %v", index+1, err))
+				if errors.Is(err, errIdleSuspended) && !c.suspended.Load() {
+					// Resumed while this reservation still counted, so
+					// the resume's pass dialed nothing for it.
+					go c.maintain()
+				}
 				return
 			}
 
@@ -697,7 +770,23 @@ func (c *Client) ensureIdleSessionPool(options *PoolOptions) {
 			c.idleSessionLock.Lock()
 			c.ensurePending--
 			current := c.options.Load()
-			if current.EnsureIdleSession < target && c.idleSession.Len() >= max(current.EnsureIdleSession, current.MinIdleSession) {
+			if session.IsClosed() {
+				// Closed meanwhile; its dieHook already ran.
+				c.idleSessionLock.Unlock()
+				return
+			}
+			if c.suspended.Load() && session.claimIdleClose() {
+				c.idleSessionLock.Unlock()
+				c.logger.Debug(fmt.Sprintf("[EnsureIdleSession] Closing session #%d (seq=%d): the pool was suspended while it was dialed",
+					index+1, session.seq))
+				if c.metricsCallback != nil {
+					c.metricsCallback.SessionClosed(suspendReason, time.Since(session.createdAt).Seconds())
+				}
+				session.Close()
+				c.updatePoolMetrics()
+				return
+			}
+			if current.EnsureIdleSession < target && c.idleSession.Len() >= max(current.EnsureIdleSession, current.MinIdleSession) && session.claimIdleClose() {
 				c.idleSessionLock.Unlock()
 				c.logger.Debug(fmt.Sprintf("[EnsureIdleSession] Closing session #%d (seq=%d): ensure_idle_session was lowered to %d while it was dialed",
 					index+1, session.seq, current.EnsureIdleSession))
@@ -809,6 +898,11 @@ func (c *Client) ageCleanup(options *PoolOptions) {
 		// The lock was released after collecting, so a session may have been
 		// handed to a new stream since. Only close it if it is still idle.
 		if !c.idleSession.Remove(s.key) {
+			continue
+		}
+		if !s.session.claimIdleClose() {
+			// A DNS query uses it; it retires once that ends.
+			c.idleSession.Insert(s.key, s.session)
 			continue
 		}
 		closed++
@@ -926,9 +1020,15 @@ func (c *Client) retireCleanup(options *PoolOptions) {
 			closing = append(closing, retiring{session, retireReasonIdle, now.Sub(session.idleSince)})
 		}
 	}
+	claimed := closing[:0]
 	for _, s := range closing {
+		if !s.session.claimIdleClose() {
+			continue
+		}
 		c.idleSession.Remove(math.MaxUint64 - s.session.seq)
+		claimed = append(claimed, s)
 	}
+	closing = claimed
 	c.idleSessionLock.Unlock()
 	for _, s := range closing {
 		c.closeRetired(s.session, s.reason, "idle "+s.idleFor.String())

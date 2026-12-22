@@ -193,6 +193,12 @@ func (c *Client) maintain() {
 	// old setting with a new one.
 	options := c.options.Load()
 	c.retireCleanup(options)
+	if c.suspended.Load() {
+		// A suspended pool keeps nothing idle: what release did not close,
+		// a DNS session whose queries have finished, goes now.
+		c.trimIdleSessionsLocked(0, suspendReason)
+		return
+	}
 	c.idleCleanup(options)
 	c.ageCleanup(options)
 	c.ensureIdleSessionPool(options)
@@ -214,10 +220,15 @@ func (c *Client) TrimIdleSessions(keep int) int {
 	if c.disableReuse {
 		return 0
 	}
-	keep = max(keep, 0)
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
+	return c.trimIdleSessionsLocked(keep, trimReason)
+}
 
+// trimIdleSessionsLocked is TrimIdleSessions with maintenanceLock held,
+// reporting the closed sessions with reason.
+func (c *Client) trimIdleSessionsLocked(keep int, reason string) int {
+	keep = max(keep, 0)
 	type candidate struct {
 		session *Session
 		key     uint64
@@ -235,7 +246,10 @@ func (c *Client) TrimIdleSessions(keep int) int {
 		switch {
 		case session.IsClosed():
 			// Its dieHook removes it shortly.
-		case session.dnsBusy():
+		case session.dnsInUse():
+			busy++
+		case session.keptIdle && now.Before(session.keptUntil):
+			// Kept by ContextWithKeepSession for the stream about to follow.
 			busy++
 		default:
 			candidates = append(candidates, candidate{session, it.Key(), session.Latency(), now.Sub(session.idleSince)})
@@ -246,25 +260,103 @@ func (c *Client) TrimIdleSessions(keep int) int {
 	})
 	kept := min(max(keep-busy, 0), len(candidates))
 	closing := candidates[kept:]
+	claimed := closing[:0]
 	for _, s := range closing {
+		// A DNS query can still have taken a slot since dnsInUse; claiming
+		// shuts the slots so that none takes one before the session closes.
+		if !s.session.claimIdleClose() {
+			busy++
+			continue
+		}
 		c.idleSession.Remove(s.key)
+		claimed = append(claimed, s)
 	}
+	closing = claimed
 	c.idleSessionLock.Unlock()
 
 	if len(closing) == 0 {
 		return 0
 	}
-	c.logger.Debug(fmt.Sprintf("[Trim] Closing %d idle sessions (keep=%d, current=%d, busy with DNS=%d)",
-		len(closing), keep, current, busy))
+	c.logger.Debug(fmt.Sprintf("[Trim] Closing %d idle sessions (reason=%s, keep=%d, current=%d, busy with DNS=%d)",
+		len(closing), reason, keep, current, busy))
 	for i, s := range closing {
 		age := now.Sub(s.session.createdAt)
 		c.logger.Debug(fmt.Sprintf("[Trim] Closing session #%d (seq=%d, age=%v, idle=%v, latency=%v, samples=%d)",
 			i+1, s.session.seq, age, s.idleFor, s.latency.Smoothed, s.latency.Samples))
 		if c.metricsCallback != nil {
-			c.metricsCallback.SessionClosed(trimReason, age.Seconds())
+			c.metricsCallback.SessionClosed(reason, age.Seconds())
 		}
 		s.session.Close()
 	}
 	c.updatePoolMetrics()
 	return len(closing)
+}
+
+// keptIdleGrace is how long a suspended pool keeps a session pooled by
+// ContextWithKeepSession for the stream expected to follow.
+const keptIdleGrace = 10 * time.Second
+
+// suspendReason is the reason reported for sessions closed because the pool
+// is suspended.
+const suspendReason = "suspend"
+
+// SetIdleSuspended suspends or resumes the idle pool and returns how many idle
+// sessions it closed.
+//
+// While suspended the client keeps no session idle: suspending closes every
+// idle session at once, a session whose last stream or probe ends is closed
+// instead of pooled, an ensure_idle_session dial that completes is closed, and
+// maintenance only retires sessions and closes the idle ones, dialing nothing
+// for ensure_idle_session. Streams still open as usual, on a new session, and
+// sessions carrying them are never touched. A session with DNS queries in
+// flight is not closed: it stays pooled until the last of them ends, and is
+// closed then.
+//
+// Resuming runs one maintenance pass, which starts dialing for
+// ensure_idle_session. The pool options are left as they are throughout, so
+// PoolOptions and SetPoolOptions work the same while suspended. Without
+// session reuse there is no pool and it only records the state.
+func (c *Client) SetIdleSuspended(suspended bool) int {
+	if c.disableReuse {
+		c.suspended.Store(suspended)
+		return 0
+	}
+	// The flag changes under maintenanceLock, so that a suspend's trim and
+	// a resume's pass cannot run against each other's state.
+	c.maintenanceLock.Lock()
+	previous := c.suspended.Swap(suspended)
+	closed := 0
+	if suspended {
+		closed = c.trimIdleSessionsLocked(0, suspendReason)
+	} else if previous {
+		// Sessions kept for a URL test are ordinary idle ones again.
+		c.idleSessionLock.Lock()
+		for it := c.idleSession.Iterate(); it.IsNotEnd(); it.MoveToNext() {
+			it.Value().keptIdle = false
+		}
+		c.idleSessionLock.Unlock()
+	}
+	c.maintenanceLock.Unlock()
+	if !suspended && previous {
+		c.maintain()
+	}
+	return closed
+}
+
+// trimSuspended closes the idle sessions while the pool is suspended.
+func (c *Client) trimSuspended() {
+	c.maintenanceLock.Lock()
+	defer c.maintenanceLock.Unlock()
+	if c.suspended.Load() {
+		c.trimIdleSessionsLocked(0, suspendReason)
+	}
+}
+
+// errIdleSuspended fails an ensure_idle_session dial that the pool was
+// suspended before.
+var errIdleSuspended = errors.New("idle pool suspended")
+
+// IdleSuspended reports whether the idle pool is suspended.
+func (c *Client) IdleSuspended() bool {
+	return c.suspended.Load()
 }

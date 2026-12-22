@@ -126,6 +126,21 @@ func (c *Client) TrimIdleSessions(keep int) int {
 	return c.sessionClient.TrimIdleSessions(keep)
 }
 
+// SetIdleSuspended suspends or resumes the idle pool and returns how many idle
+// sessions it closed. While suspended no session is kept idle: idle sessions
+// close at once, a session closes when its last stream ends, and
+// ensure_idle_session dials nothing. Streams still open, on new sessions, and
+// are never interrupted. Resuming refills the pool as the options say. See
+// session.Client.SetIdleSuspended.
+func (c *Client) SetIdleSuspended(suspended bool) int {
+	return c.sessionClient.SetIdleSuspended(suspended)
+}
+
+// IdleSuspended reports whether the idle pool is suspended.
+func (c *Client) IdleSuspended() bool {
+	return c.sessionClient.IdleSuspended()
+}
+
 // SetStatsHandler makes sessions opened from now on ask the server for its view
 // of the connection, and delivers each report to handler with the number of
 // the session it describes. It is harmless against a server that does not
@@ -174,6 +189,13 @@ func (c *Client) Probe(ctx context.Context, request ProbeRequest) (ProbeResult, 
 // IdleSessions describes the idle sessions, which a probe can name by Seq.
 func (c *Client) IdleSessions() []session.SessionInfo {
 	return c.sessionClient.IdleSessions()
+}
+
+// ContextWithKeepSession marks a CreateProxy context whose session is kept for
+// the next stream while the pool is suspended, as a latency test that warms a
+// session and then times a stream on it needs. See session.ContextWithKeepSession.
+func ContextWithKeepSession(ctx context.Context) context.Context {
+	return session.ContextWithKeepSession(ctx)
 }
 
 // Probe types and errors.

@@ -133,6 +133,41 @@ func (s *Session) dnsBusy() bool {
 	return len(s.dnsClient.pending) > 0
 }
 
+// dnsInUse reports whether a live DNS query uses the session: one waiting for
+// an answer, or one that took a slot and has not registered its request yet.
+// Slots parked by queries whose callers gave up do not count. The answer can
+// be stale by the time it is used; claimIdleClose decides for good.
+func (s *Session) dnsInUse() bool {
+	if s.dnsBusy() {
+		return true
+	}
+	// Parked first: a query that parks between the two loads then only
+	// makes the answer err towards in use.
+	parked := s.dnsParked.Load()
+	n := s.dnsUsers.Load()
+	return n > 0 && n > parked
+}
+
+// claimIdleClose marks a session that no live DNS query uses as closing, so
+// that no query takes a slot on it afterwards, and reports whether it did.
+// The caller closes the session when it returns true. Only parked slots may
+// remain: their release runs when the session closes.
+func (s *Session) claimIdleClose() bool {
+	if s.dnsBusy() {
+		return false
+	}
+	s.dnsSlotLock.Lock()
+	defer s.dnsSlotLock.Unlock()
+	// A query giving its parked slot back lowers dnsParked before dnsUsers,
+	// so between the two the session only looks more in use.
+	n := s.dnsUsers.Load()
+	if n < 0 || n > s.dnsParked.Load() {
+		return false
+	}
+	s.dnsUsers.Store(dnsSlotsClosing)
+	return true
+}
+
 // closeDNS fails every request still waiting for an answer and cancels the
 // handlers still running. It is called when the session closes.
 func (s *Session) closeDNS() {
@@ -393,15 +428,23 @@ func (c *Client) ExchangeDNS(ctx context.Context, request []byte) ([]byte, error
 		var parked atomic.Bool
 		response, err := session.exchangeDNSSlot(ctx, request, func() {
 			if parked.Load() {
+				session.dnsSlotLock.Lock()
 				session.dnsParked.Add(-1)
+				session.dnsSlotLock.Unlock()
 			}
 			c.releaseDNS(session)
 		}, func() {
 			parked.Store(true)
+			session.dnsSlotLock.Lock()
 			session.dnsParked.Add(1)
+			session.dnsSlotLock.Unlock()
 		})
 		if parked.Load() {
-			c.closeIfOnlyParked(session)
+			if !c.closeIfOnlyParked(session) && c.suspended.Load() && !c.disableReuse && !session.dnsInUse() {
+				// Only parked slots keep it; a suspended pool keeps
+				// nothing idle.
+				go c.trimSuspended()
+			}
 		}
 		if err == nil || !errors.Is(err, io.ErrClosedPipe) || ctx.Err() != nil {
 			return response, err
@@ -426,15 +469,14 @@ func (s *Session) dnsSlotFree() bool {
 // many as the server answers at once, or is closing. The query gives the slot back
 // with Client.releaseDNS.
 func (s *Session) acquireDNS() bool {
-	for {
-		n := s.dnsUsers.Load()
-		if n < 0 || n >= maxDNSPerSession {
-			return false
-		}
-		if s.dnsUsers.CompareAndSwap(n, n+1) {
-			return true
-		}
+	s.dnsSlotLock.Lock()
+	defer s.dnsSlotLock.Unlock()
+	n := s.dnsUsers.Load()
+	if n < 0 || n >= maxDNSPerSession {
+		return false
 	}
+	s.dnsUsers.Store(n + 1)
+	return true
 }
 
 // releaseDNS gives back a DNS slot taken on session.
@@ -443,9 +485,20 @@ func (s *Session) acquireDNS() bool {
 // shared by the queries that overlap it and closed by the last of them, which
 // first marks it closing so that no other query takes a slot on it.
 func (c *Client) releaseDNS(session *Session) {
-	session.dnsUsers.Add(-1)
+	session.dnsSlotLock.Lock()
+	if session.dnsUsers.Load() > 0 {
+		// A session marked closing keeps dnsSlotsClosing: its slots are
+		// shut for good, and counting down would wrap it positive.
+		session.dnsUsers.Add(-1)
+	}
+	session.dnsSlotLock.Unlock()
 	if c.closeIfOnlyParked(session) {
 		return
+	}
+	if c.suspended.Load() && !c.disableReuse && !session.IsClosed() && !session.dnsInUse() {
+		// A suspended pool keeps nothing idle; a session pooled for its DNS
+		// queries goes once they are done.
+		go c.trimSuspended()
 	}
 	if c.dnsDialActive.Load() && !session.IsClosed() {
 		// Queries waiting for a dial because every session was full can use
@@ -467,16 +520,16 @@ func (c *Client) closeIfOnlyParked(session *Session) bool {
 	if !c.disableReuse || !session.dnsDialed.Load() {
 		return false
 	}
-	for {
-		n := session.dnsUsers.Load()
-		if n < 0 || n != session.dnsParked.Load() {
-			return false
-		}
-		if session.dnsUsers.CompareAndSwap(n, dnsSlotsClosing) {
-			session.Close()
-			return true
-		}
+	session.dnsSlotLock.Lock()
+	n := session.dnsUsers.Load()
+	if n < 0 || n != session.dnsParked.Load() {
+		session.dnsSlotLock.Unlock()
+		return false
 	}
+	session.dnsUsers.Store(dnsSlotsClosing)
+	session.dnsSlotLock.Unlock()
+	session.Close()
+	return true
 }
 
 // HasIdleDNSSession reports whether a DNS query would go on an established
