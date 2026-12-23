@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anytls/sing-anytls/internal/pipe"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // Stream implements net.Conn
@@ -28,6 +29,10 @@ type Stream struct {
 	dieErr atomic.Pointer[error]
 
 	reportOnce sync.Once
+
+	// forwardedSource is the source address the client sent for the stream,
+	// see ForwardedSource.
+	forwardedSource atomic.Pointer[M.Socksaddr]
 }
 
 // newStream initiates a Stream struct
