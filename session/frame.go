@@ -37,6 +37,12 @@ const ( // cmds
 	cmdProbeRequest = 14
 	cmdProbeData    = 15
 	cmdProbeStatus  = 16
+	// cmdStreamSource carries the address a stream's connection came from
+	// on the client's side, for a client that relays other people's
+	// connections. It is a fork extension: a client only sends it to a
+	// server that offered "src=1" in its settings, between the stream's SYN
+	// and its first data, so a peer that does not know it never sees it.
+	cmdStreamSource = 17
 )
 
 const (

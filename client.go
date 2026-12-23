@@ -220,9 +220,25 @@ var (
 )
 
 func (c *Client) CreateProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	return c.CreateProxyFrom(ctx, M.Socksaddr{}, destination)
+}
+
+// CreateProxyFrom is CreateProxy for a connection that came from source, for
+// a client that relays other people's connections. A server that offered to
+// take it gets source along with the stream, see ServiceConfig. Without an
+// IP source, or with a server that did not offer, it is CreateProxy.
+func (c *Client) CreateProxyFrom(ctx context.Context, source M.Socksaddr, destination M.Socksaddr) (net.Conn, error) {
 	conn, err := c.sessionClient.CreateStream(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if source.IsIP() {
+		if stream, ok := conn.(*session.Stream); ok {
+			if _, err = stream.SendForwardedSource(ctx, source); err != nil {
+				conn.Close()
+				return nil, err
+			}
+		}
 	}
 	err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
 	if err != nil {

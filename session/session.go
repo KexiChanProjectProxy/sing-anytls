@@ -101,6 +101,9 @@ type Session struct {
 	// probe runs, when latency samples are not taken.
 	probeClient probeClientState
 	probing     atomic.Bool
+	// sourceOffered is set when the server offered to take streams' source
+	// addresses, see Stream.SendForwardedSource.
+	sourceOffered atomic.Bool
 
 	// server
 	onNewStream func(stream *Stream)
@@ -113,6 +116,9 @@ type Session struct {
 	// probeServer runs clients' probes, and is nil when the server does not
 	// offer them.
 	probeServer *probeServerState
+	// acceptSource makes the server offer to take streams' source
+	// addresses and keep the ones clients send, see SetAcceptForwardedSource.
+	acceptSource bool
 }
 
 // StatsHandler receives a statistics frame for the client session numbered
@@ -434,6 +440,9 @@ func (s *Session) recvLoop() error {
 							if s.probeServer != nil {
 								serverSettings["probe"] = "1"
 							}
+							if s.acceptSource {
+								serverSettings["src"] = "1"
+							}
 							f.data = serverSettings.ToBytes()
 							_, err = s.writeControlFrame(f)
 							if err != nil {
@@ -506,6 +515,9 @@ func (s *Session) recvLoop() error {
 							s.peerVersion.Store(uint32(byte(v)))
 						}
 						s.probeClient.offered.Store(m["probe"] == "1")
+						// Stored before the settings are marked as received,
+						// which is what SendForwardedSource waits for.
+						s.sourceOffered.Store(m["src"] == "1")
 						s.markServerSettings(m["dns"] == "1")
 					}
 					buf.Put(buffer)
@@ -556,6 +568,18 @@ func (s *Session) recvLoop() error {
 						return err
 					}
 					s.handleProbeData(sid, int(hdr.Length()))
+				}
+			case cmdStreamSource:
+				if hdr.Length() > 0 {
+					buffer := buf.Get(int(hdr.Length()))
+					if _, err := io.ReadFull(s.conn, buffer); err != nil {
+						buf.Put(buffer)
+						return err
+					}
+					if !s.isClient && s.acceptSource {
+						s.setStreamSource(sid, buffer)
+					}
+					buf.Put(buffer)
 				}
 			default:
 				// An unknown command is skipped along with its payload, so that

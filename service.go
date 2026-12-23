@@ -29,6 +29,7 @@ type Service struct {
 	statsProvider   session.StatsProvider
 	dnsHandler      session.DNSHandler
 	probeServer     *session.ProbeServer
+	acceptSource    bool
 }
 
 type ServiceConfig struct {
@@ -47,6 +48,13 @@ type ServiceConfig struct {
 	// within these limits. Its meter's context carries the authenticated
 	// user.
 	Probe *ProbeConfig
+	// AcceptForwardedSource makes the server offer to take the address each
+	// stream's connection came from on the client's side, for clients that
+	// relay other people's connections. The handler finds the address a
+	// client sent in its context, see ForwardedSourceFromContext. A client
+	// can send any address, so whether to believe it is the handler's
+	// decision; the source argument stays the connection's own peer.
+	AcceptForwardedSource bool
 }
 
 // ProbeConfig is how much probing a server allows; see session.ProbeConfig.
@@ -64,6 +72,7 @@ func NewService(config ServiceConfig) (*Service, error) {
 		logger:          config.Logger,
 		statsProvider:   config.StatsProvider,
 		dnsHandler:      config.DNSHandler,
+		acceptSource:    config.AcceptForwardedSource,
 		users:           make(map[[32]byte]string),
 	}
 	if config.Probe != nil {
@@ -138,8 +147,13 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 			return
 		}
 
-		s.handler.NewConnectionEx(ctx, wrapUoTStream(stream, destination), source, destination, onClose)
+		streamCtx := ctx
+		if forwarded := stream.ForwardedSource(); forwarded.IsValid() {
+			streamCtx = ContextWithForwardedSource(ctx, forwarded)
+		}
+		s.handler.NewConnectionEx(streamCtx, wrapUoTStream(stream, destination), source, destination, onClose)
 	}, &s.padding, s.logger)
+	session.SetAcceptForwardedSource(s.acceptSource)
 	session.SetStatsProvider(s.statsProvider)
 	session.SetProbeServer(ctx, s.probeServer)
 	if s.dnsHandler != nil {
