@@ -276,7 +276,7 @@ func (s *Session) exchangeDNSSlot(ctx context.Context, request []byte, release, 
 		if err != nil {
 			// The connection is broken; nothing else can use it. Closing it
 			// here too gives back the slot of a caller that already gave up.
-			s.Close()
+			s.closeAfterWriteError(err)
 		}
 		written <- err
 	}()
@@ -374,7 +374,7 @@ func (s *Session) writeDNSResponse(id uint32, response []byte) {
 		return
 	}
 	if err := s.writeAsyncFrame(cmdDNSResponse, id, response); err != nil {
-		s.Close()
+		s.closeAfterWriteError(err)
 	}
 }
 

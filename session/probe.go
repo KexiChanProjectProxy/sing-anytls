@@ -227,6 +227,9 @@ type probeServerState struct {
 	owner     any
 	requests  chan probeRequest
 	startOnce sync.Once
+	// started is set once the session has asked for a probe, which runs
+	// on its own goroutine and may close the session at any time.
+	started atomic.Bool
 	// upload is the upload being received, read by recvLoop.
 	upload atomic.Pointer[serverUpload]
 	// stray counts filler received outside an upload, which is accounted
@@ -268,6 +271,7 @@ func (s *Session) handleProbeRequest(id uint32, data []byte) {
 		return
 	}
 	state.startOnce.Do(func() {
+		state.started.Store(true)
 		go s.probeLoop()
 	})
 	select {
@@ -448,7 +452,7 @@ func (s *Session) sendProbe(id uint32, maxBytes int64, maxDuration time.Duration
 			n = remaining
 		}
 		if err := s.writeAsyncFrame(cmdProbeData, id, probeFiller[:n]); err != nil {
-			s.Close()
+			s.closeAfterWriteError(err)
 			return "", sent, time.Since(start), false
 		}
 		sent += n
@@ -523,7 +527,7 @@ func (s *Session) writeProbeStatus(id uint32, status util.StringMap) bool {
 		return false
 	}
 	if err := s.writeAsyncFrame(cmdProbeStatus, id, status.ToBytes()); err != nil {
-		s.Close()
+		s.closeAfterWriteError(err)
 		return false
 	}
 	return true
@@ -712,7 +716,7 @@ func (s *Session) probe(ctx context.Context, request ProbeRequest) (ProbeResult,
 	}
 	defer finish(0)
 	if err := s.writeAsyncFrame(cmdProbeRequest, id, start.ToBytes()); err != nil {
-		s.Close()
+		s.closeAfterWriteError(err)
 		return result, io.ErrClosedPipe
 	}
 	status, err := s.waitProbeStatus(ctx, probe, probeStatusTimeout)
@@ -822,7 +826,7 @@ func (s *Session) sendUpload(ctx context.Context, probe *clientProbe, maxBytes i
 			n = remaining
 		}
 		if err := s.writeAsyncFrame(cmdProbeData, probe.id, probeFiller[:n]); err != nil {
-			s.Close()
+			s.closeAfterWriteError(err)
 			return nil, sent, time.Since(begin), io.ErrClosedPipe
 		}
 		sent += n
@@ -832,7 +836,7 @@ func (s *Session) sendUpload(ctx context.Context, probe *clientProbe, maxBytes i
 	}
 	took := time.Since(begin)
 	if err := s.writeAsyncFrame(cmdProbeRequest, probe.id, util.StringMap{probeKeyAction: probeActionStop}.ToBytes()); err != nil {
-		s.Close()
+		s.closeAfterWriteError(err)
 		return nil, sent, took, io.ErrClosedPipe
 	}
 	status, err := s.waitProbeStatus(context.Background(), probe, probeStatusTimeout+probeUploadGrace)
@@ -848,7 +852,7 @@ func (s *Session) sendUpload(ctx context.Context, probe *clientProbe, maxBytes i
 // that does not confirm is closed.
 func (s *Session) stopProbe(probe *clientProbe, cause error) error {
 	if err := s.writeAsyncFrame(cmdProbeRequest, probe.id, util.StringMap{probeKeyAction: probeActionStop}.ToBytes()); err != nil {
-		s.Close()
+		s.closeAfterWriteError(err)
 		return cause
 	}
 	if status, err := s.waitProbeStatus(context.Background(), probe, probeCancelGrace); err == nil {
