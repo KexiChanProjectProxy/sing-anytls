@@ -22,6 +22,13 @@ import (
 type Session struct {
 	conn     net.Conn
 	connLock sync.Mutex
+	// writesClosed is set, under connLock, once the session has written its
+	// last frame, the faketcp upgrade or its acceptance, so that no other
+	// goroutine can put a frame on a connection about to change hands.
+	writesClosed bool
+	// detached is set when the session ended by handing conn to its caller,
+	// after an accepted faketcp upgrade. Close then leaves conn alone.
+	detached atomic.Bool
 
 	streams    map[uint32]*Stream
 	streamId   atomic.Uint32
@@ -104,6 +111,8 @@ type Session struct {
 	// sourceOffered is set when the server offered to take streams' source
 	// addresses, see Stream.SendForwardedSource.
 	sourceOffered atomic.Bool
+	// fakeTCPClient is set on a session dialed for a faketcp upgrade.
+	fakeTCPClient *fakeTCPClientState
 
 	// server
 	onNewStream func(stream *Stream)
@@ -119,6 +128,9 @@ type Session struct {
 	// acceptSource makes the server offer to take streams' source
 	// addresses and keep the ones clients send, see SetAcceptForwardedSource.
 	acceptSource bool
+	// fakeTCPServer takes clients' faketcp upgrades, and is nil when the
+	// server does not offer them.
+	fakeTCPServer *fakeTCPServerState
 }
 
 // StatsHandler receives a statistics frame for the client session numbered
@@ -223,9 +235,32 @@ func (s *Session) IsClosed() bool {
 
 // Close is used to close the session and all streams.
 func (s *Session) Close() error {
+	_, err := s.close(false)
+	return err
+}
+
+// detach closes the session like Close but leaves conn, deadlines included,
+// to the caller. It reports false when the session was already closed, conn
+// with it.
+func (s *Session) detach() bool {
+	once, _ := s.close(true)
+	return once
+}
+
+// Detached reports whether the session ended by handing its connection over
+// after a faketcp upgrade, in which case closing it did not close conn.
+func (s *Session) Detached() bool {
+	return s.detached.Load()
+}
+
+func (s *Session) close(detach bool) (bool, error) {
 	var once bool
 	s.dieOnce.Do(func() {
-		_ = s.conn.SetDeadline(time.Now())
+		if detach {
+			s.detached.Store(true)
+		} else {
+			_ = s.conn.SetDeadline(time.Now())
+		}
 		close(s.die)
 		once = true
 	})
@@ -251,9 +286,12 @@ func (s *Session) Close() error {
 			s.synDone = nil
 		}
 		s.synDoneLock.Unlock()
-		return s.conn.Close()
+		if detach {
+			return true, nil
+		}
+		return true, s.conn.Close()
 	} else {
-		return io.ErrClosedPipe
+		return false, io.ErrClosedPipe
 	}
 }
 
@@ -314,6 +352,7 @@ func (s *Session) recvLoop() error {
 	defer s.Close()
 
 	var receivedSettingsFromClient bool
+	var clientFakeTCP bool
 	var statsStarted bool
 	var hdr rawHeader
 
@@ -415,6 +454,7 @@ func (s *Session) recvLoop() error {
 					if !s.isClient {
 						receivedSettingsFromClient = true
 						m := util.StringMapFromBytes(buffer)
+						clientFakeTCP = m["faketcp"] == "1"
 						paddingF := s.padding.Load()
 						if m["padding-md5"] != paddingF.Md5 {
 							f := newFrame(cmdUpdatePaddingScheme, 0)
@@ -443,6 +483,9 @@ func (s *Session) recvLoop() error {
 							if s.acceptSource {
 								serverSettings["src"] = "1"
 							}
+							if s.fakeTCPServer != nil {
+								serverSettings["faketcp"] = "1"
+							}
 							f.data = serverSettings.ToBytes()
 							_, err = s.writeControlFrame(f)
 							if err != nil {
@@ -468,6 +511,9 @@ func (s *Session) recvLoop() error {
 					}
 					if s.isClient {
 						s.logger.Error("[Alert from server]", string(buffer))
+						if s.fakeTCPClient != nil {
+							s.fakeTCPClient.finish(nil, fmt.Errorf("remote: %s", string(buffer)))
+						}
 					}
 					buf.Put(buffer)
 					return nil
@@ -519,6 +565,11 @@ func (s *Session) recvLoop() error {
 						// which is what SendForwardedSource waits for.
 						s.sourceOffered.Store(m["src"] == "1")
 						s.markServerSettings(m["dns"] == "1")
+						if s.fakeTCPClient != nil && m["faketcp"] != "1" {
+							buf.Put(buffer)
+							s.fakeTCPClient.finish(nil, ErrFakeTCPUnsupported)
+							return nil
+						}
 					}
 					buf.Put(buffer)
 				}
@@ -580,6 +631,23 @@ func (s *Session) recvLoop() error {
 						s.setStreamSource(sid, buffer)
 					}
 					buf.Put(buffer)
+				}
+			case cmdFakeTCPUpgrade, cmdFakeTCPUpgradeAck:
+				var payload []byte
+				if hdr.Length() > 0 {
+					payload = make([]byte, int(hdr.Length()))
+					if _, err := io.ReadFull(s.conn, payload); err != nil {
+						return err
+					}
+				}
+				// A session that hands its connection over stops here and
+				// reads nothing more: what follows belongs to the new owner.
+				if hdr.Cmd() == cmdFakeTCPUpgrade {
+					if s.handleFakeTCPUpgrade(payload, receivedSettingsFromClient && clientFakeTCP) {
+						return nil
+					}
+				} else if s.handleFakeTCPUpgradeAck(payload) {
+					return nil
 				}
 			default:
 				// An unknown command is skipped along with its payload, so that
@@ -763,7 +831,7 @@ func (s *Session) statsLoop() {
 				continue
 			}
 			if err := s.writeAsyncFrame(cmdStats, 0, stats.ToBytes()); err != nil {
-				s.Close()
+				s.closeAfterWriteError(err)
 				return
 			}
 		}
@@ -871,9 +939,46 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 	return dataLen, nil
 }
 
+// writeFinalFrame is writeControlFrame for the last frame the session
+// writes; any write after it fails.
+func (s *Session) writeFinalFrame(frame frame) error {
+	buffer := buf.NewSize(len(frame.data) + headerOverHeadSize)
+	defer buffer.Release()
+	buffer.WriteByte(frame.cmd)
+	binary.BigEndian.PutUint32(buffer.Extend(4), frame.sid)
+	binary.BigEndian.PutUint16(buffer.Extend(2), uint16(len(frame.data)))
+	buffer.Write(frame.data)
+
+	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
+	if _, err := s.writeConnFinal(buffer.Bytes(), true); err != nil {
+		s.Close()
+		return err
+	}
+	s.conn.SetWriteDeadline(time.Time{})
+	return nil
+}
+
 func (s *Session) writeConn(b []byte) (n int, err error) {
+	return s.writeConnFinal(b, false)
+}
+
+// writeConnFinal writes b, and with final closes the session to writes once
+// it is written. A final write sends no padding after b: the peer stops
+// parsing frames at its end and would take any trailing padding for data of
+// the connection it is handed.
+func (s *Session) writeConnFinal(b []byte, final bool) (n int, err error) {
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
+	if s.writesClosed {
+		return 0, errWritesClosed
+	}
+	if final {
+		defer func() {
+			if err == nil {
+				s.writesClosed = true
+			}
+		}()
+	}
 
 	// calulate & send padding
 	if s.sendPadding {
@@ -883,6 +988,9 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 			pktSizes := paddingF.GenerateRecordPayloadSizes(pkt)
 			for _, l := range pktSizes {
 				remainPayloadLen := len(b)
+				if final && remainPayloadLen == 0 {
+					break
+				}
 				if l == padding.CheckMark {
 					if remainPayloadLen == 0 {
 						break
@@ -899,7 +1007,7 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 					b = b[l:]
 				} else if remainPayloadLen > 0 { // this packet contains padding and the last part of payload
 					paddingLen := l - remainPayloadLen - headerOverHeadSize
-					if paddingLen > 0 {
+					if paddingLen > 0 && !final {
 						padding := make([]byte, headerOverHeadSize+paddingLen)
 						padding[0] = cmdWaste
 						binary.BigEndian.PutUint32(padding[1:5], 0)

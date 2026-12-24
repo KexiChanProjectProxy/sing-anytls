@@ -30,6 +30,7 @@ type Service struct {
 	dnsHandler      session.DNSHandler
 	probeServer     *session.ProbeServer
 	acceptSource    bool
+	fakeTCPHandler  FakeTCPHandler
 }
 
 type ServiceConfig struct {
@@ -55,7 +56,16 @@ type ServiceConfig struct {
 	// can send any address, so whether to believe it is the handler's
 	// decision; the source argument stays the connection's own peer.
 	AcceptForwardedSource bool
+	// FakeTCPHandler, when set, makes the server offer faketcp upgrades to
+	// clients and answer them, see FakeTCPHandler and Client.UpgradeFakeTCP.
+	FakeTCPHandler FakeTCPHandler
 }
+
+// FakeTCPHandler answers a faketcp upgrade; see session.FakeTCPHandler. Its
+// context carries the authenticated user. When the answer is sent,
+// NewConnection calls run(true) before returning and does not close the
+// connection, which is the handler's from then on.
+type FakeTCPHandler = session.FakeTCPHandler
 
 // ProbeConfig is how much probing a server allows; see session.ProbeConfig.
 type ProbeConfig = session.ProbeConfig
@@ -73,6 +83,7 @@ func NewService(config ServiceConfig) (*Service, error) {
 		statsProvider:   config.StatsProvider,
 		dnsHandler:      config.DNSHandler,
 		acceptSource:    config.AcceptForwardedSource,
+		fakeTCPHandler:  config.FakeTCPHandler,
 		users:           make(map[[32]byte]string),
 	}
 	if config.Probe != nil {
@@ -161,7 +172,15 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		defer cancel()
 		session.SetDNSHandler(dnsCtx, s.dnsHandler)
 	}
+	session.SetFakeTCPHandler(ctx, passwordSha256, s.fakeTCPHandler)
 	session.Run()
+	if session.Detached() {
+		// The session handed conn to the faketcp handler, which owns it now.
+		if run := session.FakeTCPRun(); run != nil {
+			run(true)
+		}
+		return nil
+	}
 	session.Close()
 	return nil
 }

@@ -43,6 +43,18 @@ const ( // cmds
 	// server that offered "src=1" in its settings, between the stream's SYN
 	// and its first data, so a peer that does not know it never sees it.
 	cmdStreamSource = 17
+	// cmdFakeTCPUpgrade asks the server to stop framing and hand the
+	// connection over, carrying an opaque offer, and cmdFakeTCPUpgradeAck is
+	// the server's answer: a status byte, then the answer when it is
+	// fakeTCPAccepted or a reason when it is fakeTCPRefused. After an accepted
+	// upgrade neither side writes another frame. They are a fork extension:
+	// a client only sends an upgrade on a session dialed for it, with
+	// "faketcp=1" in its settings, and a server only answers one and offers
+	// "faketcp=1" in its own when it has a handler. A server that does not
+	// know them skips the upgrade as any unknown command, and a client that
+	// sees no "faketcp=1" in the server's settings gives up.
+	cmdFakeTCPUpgrade    = 18
+	cmdFakeTCPUpgradeAck = 19
 )
 
 const (

@@ -65,6 +65,7 @@ type Client struct {
 	dialOut        util.DialOutFunc
 	sessionClient  *session.Client
 	padding        atomic.TypedValue[*padding.PaddingFactory]
+	logger         logger.ContextLogger
 }
 
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
@@ -72,6 +73,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	c := &Client{
 		passwordSha256: pw[:],
 		dialOut:        config.DialOut,
+		logger:         config.Logger,
 	}
 	// Initialize the padding state of this client
 	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &c.padding)
@@ -217,6 +219,33 @@ var (
 	ErrProbeUnsupported        = session.ErrProbeUnsupported
 	ErrProbeSessionUnavailable = session.ErrProbeSessionUnavailable
 	ErrProbeTimeout            = session.ErrProbeTimeout
+)
+
+// UpgradeFakeTCP dials a new connection, authenticated like any session but
+// kept out of the pool, sends the server offer, and once the server's handler
+// accepts it returns the connection and the handler's answer. Neither side
+// frames anything on the connection after that, and it is the caller's to use
+// and close. It returns ErrFakeTCPUnsupported when the server does not offer
+// upgrades and a *FakeTCPRefusedError when it refuses this one. ctx bounds the
+// whole exchange.
+func (c *Client) UpgradeFakeTCP(ctx context.Context, offer []byte) (net.Conn, []byte, error) {
+	conn, err := c.createOutboundConnection(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	answer, err := session.UpgradeFakeTCP(ctx, conn, &c.padding, c.logger, c.sessionClient.PoolOptions().ClientMetadata, offer)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, answer, nil
+}
+
+// FakeTCP errors.
+type FakeTCPRefusedError = session.FakeTCPRefusedError
+
+var (
+	ErrFakeTCPUnsupported     = session.ErrFakeTCPUnsupported
+	ErrFakeTCPPayloadTooLarge = session.ErrFakeTCPPayloadTooLarge
 )
 
 func (c *Client) CreateProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
